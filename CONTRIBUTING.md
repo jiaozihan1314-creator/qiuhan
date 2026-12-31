@@ -5,10 +5,15 @@ Thanks for helping improve `termux-cf-adb`.
 ## Development setup
 
 ```bash
+git clone https://github.com/jiaozihan1314-creator/qiuhan.git
+cd qiuhan
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev]"
 python -m pytest
+
+The package is not published on PyPI yet. Do not document or rely on
+`pip install termux-cf-adb` until that publishing step is done.
 ```
 
 The runtime uses only the Python standard library. Keep it that way unless a

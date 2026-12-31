@@ -11,9 +11,24 @@ On the Android device, run Termux with `sshd` and a Cloudflare Tunnel that
 points at the Termux SSH listener (commonly `127.0.0.1:8022`). On the laptop,
 install official Google platform-tools, OpenSSH, and `cloudflared`.
 
-```bash
-python3 -m pip install termux-cf-adb
+This package is **not published on PyPI yet**. PyPI publishing is planned.
+Install from this repository:
 
+```bash
+python3 -m pip install git+https://github.com/jiaozihan1314-creator/qiuhan.git
+```
+
+Or clone and install editable:
+
+```bash
+git clone https://github.com/jiaozihan1314-creator/qiuhan.git
+cd qiuhan
+python3 -m pip install -e .
+```
+
+Then configure and connect:
+
+```bash
 termux-cf-adb init-config \
   --hostname ssh.example.com \
   --user u0_a123 \
@@ -22,14 +37,21 @@ termux-cf-adb init-config \
   --write-ssh
 
 termux-cf-adb doctor
-termux-cf-adb pair --pairing-port 37001 --code 123456
+termux-cf-adb pair --pairing-port 37001
 termux-cf-adb connect
 termux-cf-adb status
+termux-cf-adb disconnect
 ```
 
-Replace the placeholders with values from your own setup. The pairing port and
-6-digit code come from Android Wireless debugging. `37000` / `37001` above are
-examples only.
+Replace the placeholders with values from your own setup. Copy the wireless
+debugging **IP address and ports** from the phone's Developer options →
+Wireless debugging screen. `127.0.0.1` is only a default; some devices do not
+listen on loopback and instead show a LAN address such as `192.168.1.100`.
+The pairing port and 6-digit code also come from that screen. `37000` /
+`37001` above are examples only.
+
+`pair` prompts for the 6-digit code so it is not stored in shell history.
+Avoid `pair --code 123456` on a shared machine.
 
 ## Architecture
 
@@ -70,8 +92,13 @@ Traffic path:
    on the device.
 
 When Termux and wireless debugging run on the same phone, `<device_ip>` is
-usually `127.0.0.1`. Use a private LAN address such as `192.168.1.100` only
-when Termux must reach ADB on another host on that LAN.
+often `127.0.0.1`, but that default is not universal. Some Android
+devices/ROMs do not make Wireless debugging listen on loopback and only bind
+the address shown on the Wireless debugging screen (for example
+`192.168.1.100`). Always copy the exact `IP:port` from Developer options →
+Wireless debugging instead of assuming `127.0.0.1` will work. Use a private
+LAN address when Termux must reach ADB on that interface or on another host
+on the LAN.
 
 ## Installation
 
@@ -84,6 +111,12 @@ Requirements:
   [platform-tools](https://developer.android.com/tools/releases/platform-tools)
   (`adb` 35 or newer)
 
+This package is not on PyPI yet; publishing is planned. Install from GitHub:
+
+```bash
+python3 -m pip install git+https://github.com/jiaozihan1314-creator/qiuhan.git
+```
+
 From a clone of this repository:
 
 ```bash
@@ -91,6 +124,8 @@ git clone https://github.com/jiaozihan1314-creator/qiuhan.git
 cd qiuhan
 python3 -m pip install -e .
 ```
+
+Do not run `pip install termux-cf-adb` until the package is published.
 
 The package has no third-party runtime dependencies.
 
@@ -132,6 +167,11 @@ Host termux-phone
 # END termux-cf-adb
 ```
 
+`--device-ip` defaults to `127.0.0.1`. Check the phone's Developer options →
+Wireless debugging screen and pass the IP shown there if it is not loopback.
+`--device-port` must be the **connect** port from that same screen; wireless
+debugging ports rotate and should be updated when they change.
+
 Complete Cloudflare Access login in a browser if `cloudflared` asks for it
 before the first SSH connection.
 
@@ -142,10 +182,13 @@ localhost forward, runs `adb pair 127.0.0.1:<local_pair_port>`, then closes
 the temporary tunnel.
 
 ```bash
-termux-cf-adb pair --pairing-port 37001 --code 123456
+termux-cf-adb pair --pairing-port 37001
 ```
 
-If `--code` is omitted and stdin is a TTY, the CLI prompts for the code.
+If `--code` is omitted and stdin is a TTY, the CLI prompts for the code with
+`getpass`, so the digits are not echoed. Prefer that interactive prompt.
+Passing `--code` on the command line may leave the pairing code in shell
+history. Use `--code` only when stdin is not a TTY.
 
 ### `connect`
 
@@ -162,6 +205,26 @@ The local forward is always built as:
 ssh -N -o ExitOnForwardFailure=yes -o GatewayPorts=no \
   -L 127.0.0.1:5555:127.0.0.1:37000 termux-phone
 ```
+
+If a previous tunnel is still running, `connect` reuses it only when the
+recorded target (`ssh_host`, `local_bind`, `local_port`, `device_ip`,
+`device_port`) matches the requested target **and** the live process is still
+the same `ssh` tunnel. If `device_port` or another target field changed,
+the old tunnel is stopped and a new one is started.
+
+### `disconnect` / `stop`
+
+Stops the background SSH tunnel started by `connect`, disconnects ADB from
+the local endpoint, and clears `state.json`:
+
+```bash
+termux-cf-adb disconnect
+termux-cf-adb stop
+```
+
+The command verifies that the recorded PID is still the expected `ssh`
+process before sending `SIGTERM`. It reports whether the tunnel was stopped,
+already dead, or left running because PID verification failed.
 
 ### `status`
 
@@ -183,7 +246,9 @@ termux-cf-adb benchmark --count 5
 ### `doctor`
 
 Checks for `ssh`, `cloudflared`, `adb`, the config file, and the managed SSH
-Host block. It also warns when `adb` is older than platform-tools 35.
+Host block. It also warns when `adb` is older than platform-tools 35, and
+reminds you to confirm `device_ip` against the Wireless debugging screen
+when the configured address is `127.0.0.1`.
 
 ```bash
 termux-cf-adb doctor
@@ -207,6 +272,9 @@ termux-cf-adb doctor
 - **Wireless debugging authentication remains in place.** Pairing still
   requires the device's 6-digit code. This tool does not bypass Android
   debugging authorization prompts.
+- **Tunnel PIDs are verified before they are signalled.** `disconnect` /
+  `stop` inspects the live process command line and refuses to send
+  `SIGTERM` if the PID no longer belongs to the recorded `ssh` forward.
 
 Keep Cloudflare Access policies tight, protect the Termux SSH key, and turn
 wireless debugging off when you are not using it.
@@ -220,7 +288,7 @@ Default config path: `~/.config/termux-cf-adb/config.json`
 | `hostname` | `ssh.example.com` | Cloudflare Access SSH hostname |
 | `ssh_user` | `u0_a123` | Termux SSH username |
 | `host_alias` | `termux-phone` | `Host` alias written to SSH config |
-| `device_ip` | `127.0.0.1` | ADB address as seen from Termux |
+| `device_ip` | `127.0.0.1` | ADB address as seen from Termux. Confirm against the Wireless debugging screen; some devices only listen on a LAN IP such as `192.168.1.100`. |
 | `device_port` | `37000` | Wireless debugging connect port |
 | `local_port` | `5555` | Laptop localhost port for `adb connect` |
 | `local_pair_port` | `5556` | Laptop localhost port used only while pairing |
