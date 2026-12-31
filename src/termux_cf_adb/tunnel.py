@@ -9,6 +9,7 @@ import shlex
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -105,6 +106,7 @@ def build_ssh_tunnel_command(
     device_port: int,
     bind_address: str = DEFAULT_BIND_ADDRESS,
     ssh_bin: str = "ssh",
+    ssh_config: Path | None = None,
 ) -> list[str]:
     """Return an argv list for a localhost-only SSH local forward.
 
@@ -123,6 +125,15 @@ def build_ssh_tunnel_command(
     return [
         ssh_bin,
         "-N",
+        *(["-F", str(ssh_config.expanduser().resolve())] if ssh_config else []),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
         "-o",
         "ExitOnForwardFailure=yes",
         "-o",
@@ -391,10 +402,7 @@ def extract_forward_spec(command: Sequence[str]) -> str | None:
 
 
 def argv_contains_token(argv: Sequence[str], token: str) -> bool:
-    if token in argv:
-        return True
-    joined = " ".join(argv)
-    return token in joined.split() or token in joined
+    return token in argv
 
 
 def process_matches_ssh_tunnel(
@@ -422,30 +430,35 @@ def process_matches_ssh_tunnel(
 
     if not forward_spec:
         return False, "recorded tunnel is missing the expected -L forward spec"
-    if not argv_contains_token(identity.argv, forward_spec):
+    if extract_forward_spec(identity.argv) != forward_spec:
         return False, (
             f"pid {identity.pid} ssh command does not contain forward spec "
             f"{forward_spec}"
         )
-    if ssh_host and not argv_contains_token(identity.argv, ssh_host):
+    if ssh_host and identity.argv[-1] != ssh_host:
         return False, (
             f"pid {identity.pid} ssh command does not target host {ssh_host}"
         )
     if expected_command:
-        for required in ("-N", "-L"):
-            if required in expected_command and required not in identity.argv:
-                # ps fallback may glue flags; also accept the token in the joined line.
-                if not argv_contains_token(identity.argv, required):
-                    return False, (
-                        f"pid {identity.pid} ssh command is missing {required}"
-                    )
-    if expected_start_time and identity.start_time:
+        if tuple(identity.argv[1:]) != tuple(expected_command[1:]):
+            return False, f"pid {identity.pid} ssh arguments differ from recorded command"
+    if expected_start_time:
         if identity.start_time != expected_start_time:
             return False, (
                 f"pid {identity.pid} start time {identity.start_time!r} does not "
                 f"match recorded start time {expected_start_time!r}"
             )
     return True, "process matches recorded ssh tunnel"
+
+
+def state_int(value: object) -> int:
+    """Normalize state integers without accepting booleans or malformed values."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return 0
+    try:
+        return int(value)
+    except ValueError:
+        return 0
 
 
 def recorded_tunnel_target(state: dict[str, object]) -> dict[str, object]:
@@ -457,20 +470,15 @@ def recorded_tunnel_target(state: dict[str, object]) -> dict[str, object]:
     forward_spec = str(state.get("forward_spec") or "") or (
         extract_forward_spec(command_list) or ""
     )
-    try:
-        local_port = int(state.get("local_port") or 0)
-    except (TypeError, ValueError):
-        local_port = 0
-    try:
-        device_port = int(state.get("device_port") or 0)
-    except (TypeError, ValueError):
-        device_port = 0
-    try:
-        pid = int(state.get("pid") or 0)
-    except (TypeError, ValueError):
-        pid = 0
+    local_port = state_int(state.get("local_port"))
+    device_port = state_int(state.get("device_port"))
+    pid = state_int(state.get("pid"))
     return {
         "ssh_host": ssh_host,
+        "hostname": str(state.get("hostname") or ""),
+        "ssh_user": str(state.get("ssh_user") or ""),
+        "identity_file": str(state.get("identity_file") or ""),
+        "ssh_config": str(state.get("ssh_config") or ""),
         "local_bind": local_bind,
         "local_port": local_port,
         "device_ip": str(state.get("device_ip") or ""),
@@ -484,7 +492,7 @@ def recorded_tunnel_target(state: dict[str, object]) -> dict[str, object]:
 
 
 def tunnel_targets_match(recorded: dict[str, object], requested: dict[str, object]) -> bool:
-    keys = ("ssh_host", "local_bind", "local_port", "device_ip", "device_port")
+    keys = ("ssh_host", "hostname", "ssh_user", "identity_file", "ssh_config", "local_bind", "local_port", "device_ip", "device_port")
     return all(recorded.get(key) == requested.get(key) for key in keys)
 
 
@@ -496,7 +504,7 @@ def verify_recorded_tunnel_process(
 ) -> tuple[bool, str]:
     """Check that the PID in *state* is still the recorded SSH tunnel."""
     target = recorded_tunnel_target(state)
-    pid = int(target["pid"] or 0)
+    pid = state_int(target["pid"])
     if pid <= 0:
         return False, "no tunnel pid is recorded"
     if not pid_is_running(pid):
@@ -522,14 +530,33 @@ def start_tunnel(
     """Start the SSH tunnel in a new session with no shell expansion."""
     if not command_binds_localhost_only(command):
         raise TunnelError("refusing to start a tunnel that is not bound to localhost")
+    spec = extract_forward_spec(command)
+    if spec is None:
+        raise TunnelError("missing local forward")
+    host = _bind_host_from_forward_spec(spec)
+    assert host is not None
+    remainder = spec[len(host) + (3 if ":" in host else 1):]
+    port = int(remainder.split(":", 1)[0])
+    # Check only the explicitly requested loopback port, never scan.
+    if local_port_is_open(port, host=host):
+        raise TunnelError(f"local port {port} is already in use; choose another explicit port")
     launcher = popen or subprocess.Popen
-    return launcher(
-        list(command),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    # A file avoids a long-running child's stderr pipe filling or breaking
+    # when this CLI exits. Keep it private and read it on startup failure.
+    stderr_file = tempfile.TemporaryFile(mode="w+b")
+    try:
+        process = launcher(
+            list(command), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=stderr_file, start_new_session=True,
+        )
+    except OSError as exc:
+        stderr_file.close()
+        raise TunnelError(f"could not start SSH: {exc}") from exc
+    except BaseException:
+        stderr_file.close()
+        raise
+    process.stderr = stderr_file
+    return process
 
 
 def stop_owned_process(
@@ -619,6 +646,14 @@ def stop_tunnel(
                 detail=f"stopped ssh tunnel pid {pid}",
             )
         time.sleep(0.05)
+    # PID may have been recycled while waiting for TERM. Verify again.
+    identity = read_process_identity(pid, proc_root=proc_root, runner=runner)
+    if identity is None or not process_matches_ssh_tunnel(
+        identity, expected_forward_spec=expected_forward_spec,
+        expected_ssh_host=expected_ssh_host, expected_command=expected_command,
+        expected_start_time=expected_start_time,
+    )[0]:
+        return TunnelStopResult("skipped_unverified", pid, "PID identity changed after SIGTERM")
     try:
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -638,7 +673,9 @@ def read_process_stderr(process: subprocess.Popen[bytes]) -> str:
     if process.stderr is None:
         return ""
     try:
-        data = process.stderr.read()
+        if process.stderr.seekable():
+            process.stderr.seek(0)
+        data = process.stderr.read(8192)
     except OSError:
         return ""
     if not data:
@@ -653,15 +690,26 @@ def ensure_tunnel_started(
     wait_timeout: float = 8.0,
     startup_grace: float = 0.2,
 ) -> None:
-    time.sleep(startup_grace)
-    if process.poll() is not None:
-        detail = read_process_stderr(process)
-        message = "SSH tunnel exited before the local forward became ready"
-        if detail:
-            message = f"{message}: {detail}"
-        raise TunnelError(message)
-    if not wait_for_local_port(local_port, timeout=wait_timeout):
+    deadline = time.monotonic() + wait_timeout
+    try:
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                detail = read_process_stderr(process)
+                raise TunnelError(
+                    "SSH tunnel exited before the local forward became ready"
+                    + (f": {detail}" if detail else "")
+                )
+            if local_port_is_open(local_port):
+                time.sleep(startup_grace)
+                if process.poll() is None:
+                    return
+            time.sleep(0.1)
         stop_owned_process(process)
+        detail = read_process_stderr(process)
         raise TunnelError(
-            f"timed out waiting for localhost:{local_port} after starting the SSH tunnel"
+            f"timed out waiting for localhost:{local_port}; complete SSH/Cloudflare "
+            "authentication interactively first" + (f": {detail}" if detail else "")
         )
+    except BaseException:
+        stop_owned_process(process)
+        raise

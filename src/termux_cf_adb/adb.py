@@ -194,7 +194,7 @@ def summarize_latencies(samples_ms: Sequence[float]) -> LatencyStats:
 def localhost_serial(local_port: int, *, bind_address: str = "127.0.0.1") -> str:
     bind = validate_bind_address(bind_address)
     port = validate_local_port(local_port)
-    return f"{bind}:{port}"
+    return f"[{bind}]:{port}" if ":" in bind else f"{bind}:{port}"
 
 
 def _run(
@@ -253,11 +253,12 @@ def pair_device(
     if not re.fullmatch(r"\d{6}", pairing_code):
         raise AdbError("pairing code must be the 6-digit wireless debugging code")
     result = _run(
-        [adb_bin, "pair", serial, pairing_code],
+        [adb_bin, "pair", serial],
         runner=runner,
         timeout=20.0,
+        input_text=pairing_code + "\n",
     )
-    output = ((result.stdout or "") + (result.stderr or "")).strip()
+    output = ((result.stdout or "") + (result.stderr or "")).strip().replace(pairing_code, "[redacted]")
     if result.returncode != 0 or "successfully paired" not in output.lower():
         raise AdbError(output or f"adb pair failed for {serial}")
     return output

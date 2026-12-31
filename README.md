@@ -7,6 +7,7 @@ are not published on the public internet.
 
 ## Quick Start
 
+Run the CLI on Linux or macOS (POSIX); Windows is not currently supported.
 On the Android device, run Termux with `sshd` and a Cloudflare Tunnel that
 points at the Termux SSH listener (commonly `127.0.0.1:8022`). On the laptop,
 install official Google platform-tools, OpenSSH, and `cloudflared`.
@@ -26,7 +27,9 @@ cd qiuhan
 python3 -m pip install -e .
 ```
 
-Then configure and connect:
+Use a virtual environment (recommended on externally managed Python installs)
+or `pipx install git+https://github.com/jiaozihan1314-creator/qiuhan.git` to
+avoid modifying the system Python. Then configure and connect:
 
 ```bash
 termux-cf-adb init-config \
@@ -37,6 +40,9 @@ termux-cf-adb init-config \
   --write-ssh
 
 termux-cf-adb doctor
+# First connection: verify the SSH host fingerprint and authenticate interactively.
+ssh termux-phone
+# Exit the SSH shell before continuing.
 termux-cf-adb pair --pairing-port 37001
 termux-cf-adb connect
 termux-cf-adb status
@@ -172,8 +178,30 @@ Wireless debugging screen and pass the IP shown there if it is not loopback.
 `--device-port` must be the **connect** port from that same screen; wireless
 debugging ports rotate and should be updated when they change.
 
-Complete Cloudflare Access login in a browser if `cloudflared` asks for it
-before the first SSH connection.
+Before the first background connection, run `ssh termux-phone` interactively,
+verify the displayed host fingerprint against the phone, and complete any
+Cloudflare Access login. Load an encrypted SSH key into your chosen SSH agent
+if needed. Exit the SSH shell afterward. For a nondefault SSH config, use
+`ssh -F /path/to/config termux-phone`. The CLI's background SSH is noninteractive
+and requires an already trusted host key.
+
+`pair`, `connect`, and `doctor` check OpenSSH's effective settings, not just
+the presence of a Host alias. Both connection commands pass the selected SSH
+configuration to SSH. Conflicting hostname, user, proxy, identity, or extra
+forwarding settings are rejected. Keep the selected SSH config dedicated to
+this device where possible.
+
+### `set-port`
+
+When Android changes its wireless debugging connect port, enter the new
+explicit port from the device screen:
+
+```bash
+termux-cf-adb set-port 37002
+termux-cf-adb connect
+```
+
+Optionally add `--device-ip` if the address changed. No ports are scanned.
 
 ### `pair`
 
@@ -187,8 +215,9 @@ termux-cf-adb pair --pairing-port 37001
 
 If `--code` is omitted and stdin is a TTY, the CLI prompts for the code with
 `getpass`, so the digits are not echoed. Prefer that interactive prompt.
-Passing `--code` on the command line may leave the pairing code in shell
-history. Use `--code` only when stdin is not a TTY.
+The subprocess receives the pairing code over standard input. Passing
+`--code` to this CLI can still leave it in the caller's shell history and
+process list; prefer the interactive prompt.
 
 ### `connect`
 
@@ -209,8 +238,12 @@ ssh -N -o ExitOnForwardFailure=yes -o GatewayPorts=no \
 If a previous tunnel is still running, `connect` reuses it only when the
 recorded target (`ssh_host`, `local_bind`, `local_port`, `device_ip`,
 `device_port`) matches the requested target **and** the live process is still
-the same `ssh` tunnel. If `device_port` or another target field changed,
-the old tunnel is stopped and a new one is started.
+the same `ssh` tunnel. If the device port, effective SSH hostname, user, identity path, or selected
+SSH configuration changed, the old tunnel is not reused. An already occupied
+local port is rejected. A newly started tunnel is cleaned up if ADB connection
+or startup fails or is interrupted. A reused tunnel is left running with a
+warning if ADB connection fails. `connect` overrides are temporary; use
+`set-port` for a persistent wireless debugging port change.
 
 ### `disconnect` / `stop`
 
@@ -228,8 +261,10 @@ already dead, or left running because PID verification failed.
 
 ### `status`
 
-Shows whether the tunnel process is running, whether the local port is open
-on `127.0.0.1`, and the current `adb devices` list.
+Shows the recorded tunnel process, active localhost port, and current ADB
+devices. The exit code is 0 only when the recorded tunnel is verified,
+its local port is open, and its device reports `device`; otherwise it is 1.
+Temporary local-port overrides are read from the recorded state.
 
 ```bash
 termux-cf-adb status
@@ -237,7 +272,7 @@ termux-cf-adb status
 
 ### `benchmark`
 
-Measures `adb shell` round-trip latency over the localhost serial:
+Measures `adb shell` round-trip latency over the verified active tunnel's localhost serial:
 
 ```bash
 termux-cf-adb benchmark --count 5
@@ -248,7 +283,8 @@ termux-cf-adb benchmark --count 5
 Checks for `ssh`, `cloudflared`, `adb`, the config file, and the managed SSH
 Host block. It also warns when `adb` is older than platform-tools 35, and
 reminds you to confirm `device_ip` against the Wireless debugging screen
-when the configured address is `127.0.0.1`.
+when the configured address is `127.0.0.1`. It also warns about placeholder
+hostnames and usernames.
 
 ```bash
 termux-cf-adb doctor
@@ -296,6 +332,11 @@ Default config path: `~/.config/termux-cf-adb/config.json`
 
 Override paths with `--config`, `--ssh-config`, `TERMUX_CF_ADB_HOME`,
 `TERMUX_CF_ADB_CONFIG`, or `TERMUX_CF_ADB_SSH_CONFIG`.
+State is stored in `state.json` for the default config and in a separate
+`state-<hash>.json` for each custom config. Use the same config for `connect`,
+`status`, `benchmark`, and `disconnect`; use different localhost ports and
+dedicated SSH config files when managing multiple devices. State writes are
+atomic.
 
 ## Development
 
@@ -304,7 +345,7 @@ python3 -m pip install -e ".[dev]"
 python -m pytest
 ```
 
-CI runs `pytest` on Python 3.10, 3.11, and 3.12.
+CI runs `pytest` on Linux (Python 3.10–3.12) and macOS (Python 3.12). Unit tests do not establish real-device connectivity.
 
 ## License
 

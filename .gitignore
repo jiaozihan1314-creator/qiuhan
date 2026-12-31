@@ -52,6 +52,7 @@ coverage.xml
 # Local config that may contain hostnames or keys
 config.json
 state.json
+state-*.json
 *.pem
 *.key
 id_ed25519

@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 
 from termux_cf_adb.config import AppConfig, save_config
-from termux_cf_adb.ssh_config import build_ssh_host_config, render_ssh_block, upsert_ssh_config
+from termux_cf_adb.ssh_config import (
+    build_ssh_host_config,
+    render_ssh_block,
+    upsert_ssh_config,
+)
 
 
 @pytest.fixture

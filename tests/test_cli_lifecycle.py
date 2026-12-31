@@ -61,6 +61,10 @@ def _recorded_state(**overrides: Any) -> dict[str, Any]:
     state = {
         "pid": 4242,
         "ssh_host": "termux-phone",
+        "hostname": "ssh.example.com",
+        "ssh_user": "u0_a123",
+        "identity_file": "",
+        "ssh_config": str((Path.home() / ".ssh" / "config").resolve()),
         "host_alias": "termux-phone",
         "local_bind": "127.0.0.1",
         "local_port": 5555,

@@ -6,11 +6,15 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -27,3 +31,25 @@ jobs:
 
       - name: Run pytest
         run: python -m pytest
+
+      - name: Lint and check types
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          python -m ruff check --select E9,F,I src tests
+          python -m mypy src
+
+      - name: Build and smoke-test distribution packages
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          python -m pip install build
+          python -m build
+          wheel="$(find "$PWD/dist" -name '*.whl' -print -quit)"
+          sdist="$(find "$PWD/dist" -name '*.tar.gz' -print -quit)"
+          scratch="$(mktemp -d)"
+          cd "$scratch"
+          python -m venv wheel-env
+          wheel-env/bin/python -m pip install "$wheel"
+          wheel-env/bin/termux-cf-adb --help
+          python -m venv sdist-env
+          sdist-env/bin/python -m pip install "$sdist"
+          sdist-env/bin/termux-cf-adb --help

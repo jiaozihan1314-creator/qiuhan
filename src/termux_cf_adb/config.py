@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -70,8 +72,28 @@ def default_ssh_config_path() -> Path:
     return Path.home() / ".ssh" / "config"
 
 
-def state_path() -> Path:
-    return app_home() / "state.json"
+def state_path(config_path: Path | None = None) -> Path:
+    path = (config_path or default_config_path()).expanduser().resolve()
+    if path == (app_home() / "config.json").expanduser().resolve():
+        return app_home() / "state.json"
+    digest = hashlib.sha256(os.fsencode(path)).hexdigest()
+    return app_home() / f"state-{digest}.json"
+
+
+def _atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def validate_hostname(hostname: str) -> str:
@@ -173,18 +195,12 @@ def load_config(path: Path | None = None) -> AppConfig:
 def save_config(config: AppConfig, path: Path | None = None) -> Path:
     validated = validate_config(config)
     config_path = path or default_config_path()
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(validated.to_dict(), indent=2, sort_keys=True) + "\n"
-    config_path.write_text(payload, encoding="utf-8")
-    try:
-        os.chmod(config_path, 0o600)
-    except OSError:
-        pass
+    _atomic_json_write(config_path, validated.to_dict())
     return config_path
 
 
-def load_state() -> dict[str, Any]:
-    path = state_path()
+def load_state(config_path: Path | None = None) -> dict[str, Any]:
+    path = state_path(config_path)
     if not path.is_file():
         return {}
     try:
@@ -194,18 +210,11 @@ def load_state() -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def save_state(state: dict[str, Any]) -> Path:
-    path = state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+def save_state(state: dict[str, Any], config_path: Path | None = None) -> Path:
+    path = state_path(config_path)
+    _atomic_json_write(path, state)
     return path
 
 
-def clear_state() -> None:
-    path = state_path()
-    if path.exists():
-        path.unlink()
+def clear_state(config_path: Path | None = None) -> None:
+    state_path(config_path).unlink(missing_ok=True)

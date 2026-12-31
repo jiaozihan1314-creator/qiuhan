@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import run as _ssh_run
 
 from termux_cf_adb.config import (
+    AppConfig,
     validate_host_alias,
     validate_hostname,
     validate_identity_file,
@@ -66,7 +69,10 @@ def render_ssh_block(config: SshHostConfig) -> str:
         "    GatewayPorts no",
     ]
     if config.identity_file:
-        lines.insert(5, f"    IdentityFile {config.identity_file}")
+        identity = config.identity_file
+        if any(ch.isspace() for ch in identity) or '"' in identity or "\\" in identity or "#" in identity:
+            identity = '"' + identity.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        lines.insert(5, f"    IdentityFile {identity}")
     lines.append(MARKER_END)
     block = "\n".join(lines) + "\n"
     validate_ssh_block(block)
@@ -112,25 +118,20 @@ def upsert_ssh_config(path: Path, block: str) -> Path:
     """Insert or replace the managed block in an SSH config file."""
     validate_ssh_block(block)
     path = path.expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     existing = path.read_text(encoding="utf-8") if path.is_file() else ""
     current = extract_managed_block(existing)
-    if current is None:
-        prefix = existing
-        if prefix and not prefix.endswith("\n"):
-            prefix += "\n"
-        if prefix and not prefix.endswith("\n\n"):
-            prefix += "\n"
-        updated = prefix + block
+    if current is not None:
+        existing = existing.replace(current, "", 1)
+    # OpenSSH takes the first value for most options. Put our specific block
+    # before broad Host patterns, then reset the scope of original defaults.
+    if existing.strip():
+        if existing.startswith("Host *\n# termux-cf-adb: original defaults\n"):
+            existing = existing.removeprefix("Host *\n# termux-cf-adb: original defaults\n")
+        updated = block + "Host *\n# termux-cf-adb: original defaults\n" + existing
     else:
-        updated = existing.replace(current, block, 1)
-        if MARKER_BEGIN not in updated:
-            raise SshConfigError("failed to replace managed SSH block")
+        updated = block
 
     path.write_text(updated, encoding="utf-8")
     try:
@@ -153,3 +154,57 @@ def ssh_config_has_alias(path: Path, host_alias: str) -> bool:
         return False
     match = _HOST_LINE_RE.search(block)
     return bool(match and match.group(1) == host_alias)
+
+
+def verify_effective_ssh_config(path: Path, config: AppConfig, *, runner=None) -> None:
+    """Validate the selected file and OpenSSH's resolved options without a connection."""
+    if not ssh_config_has_alias(path, config.host_alias):
+        raise SshConfigError(
+            f"SSH config at {path} is missing a valid managed Host block for "
+            f"{config.host_alias}. Run init-config --write-ssh."
+        )
+    execute = runner or _ssh_run
+    try:
+        result = execute(
+            ["ssh", "-G", "-F", str(path.expanduser().resolve()), config.host_alias],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SshConfigError(f"could not resolve selected SSH config: {exc}") from exc
+    if result.returncode:
+        raise SshConfigError("OpenSSH rejected the selected config; check ssh -G -F locally")
+    options: dict[str, list[str]] = {}
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        options.setdefault(key.lower(), []).append(value.strip())
+    expected = {
+        "hostname": config.hostname,
+        "user": config.ssh_user,
+        "proxycommand": PROXY_COMMAND,
+        "gatewayports": "no",
+        "identitiesonly": "yes",
+    }
+    for key, value in expected.items():
+        actual = options.get(key, [])
+        if actual != [value]:
+            raise SshConfigError(
+                f"effective SSH {key} differs from the expected configuration; "
+                "review the managed Host block and conflicting SSH settings"
+            )
+    if config.identity_file:
+        actual = options.get("identityfile", [])
+        wanted = os.path.expanduser(config.identity_file)
+        if len(actual) != 1 or os.path.expanduser(actual[0]) != wanted:
+            raise SshConfigError("effective SSH IdentityFile does not match the configured identity")
+    if options.get("permitlocalcommand", ["no"])[0] not in ("no", "false"):
+        raise SshConfigError("selected SSH config must not enable local commands")
+    if any(options.get(key) for key in ("localforward", "remoteforward", "dynamicforward")):
+        raise SshConfigError("selected SSH config contains extra forwarding rules")
+    if options.get("proxyjump", ["none"]) != ["none"]:
+        raise SshConfigError("selected SSH config must not use ProxyJump")
+    if options.get("controlmaster", ["false"])[0] not in ("false", "no"):
+        raise SshConfigError("selected SSH config must not enable SSH connection multiplexing")
+    if options.get("controlpath", ["none"]) != ["none"]:
+        raise SshConfigError("selected SSH config must not reuse an SSH control socket")
+    if options.get("stricthostkeychecking", ["ask"])[0] in ("no", "off", "false"):
+        raise SshConfigError("selected SSH config must not disable SSH host-key checking")
