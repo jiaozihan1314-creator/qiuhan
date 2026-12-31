@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "termux-cf-adb"
-version = "0.1.0"
+version = "0.1.1"
 description = "Safely connect wireless ADB to a Termux device over Cloudflare Tunnel, with ADB bound to localhost only."
 readme = "README.md"
 license = "MIT"

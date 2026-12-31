@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-12-31
 
 - Validate effective SSH configuration and pass the selected config to SSH.
 - Avoid stale tunnel reuse when the configured target changes.

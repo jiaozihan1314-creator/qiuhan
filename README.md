@@ -12,8 +12,7 @@ On the Android device, run Termux with `sshd` and a Cloudflare Tunnel that
 points at the Termux SSH listener (commonly `127.0.0.1:8022`). On the laptop,
 install official Google platform-tools, OpenSSH, and `cloudflared`.
 
-This package is **not published on PyPI yet**. PyPI publishing is planned.
-Install from this repository:
+For the packaged release, see [PyPI](https://pypi.org/project/termux-cf-adb/). Until the first release is published, install directly from this repository:
 
 ```bash
 python3 -m pip install git+https://github.com/jiaozihan1314-creator/qiuhan.git
@@ -117,7 +116,8 @@ Requirements:
   [platform-tools](https://developer.android.com/tools/releases/platform-tools)
   (`adb` 35 or newer)
 
-This package is not on PyPI yet; publishing is planned. Install from GitHub:
+When a release is available on PyPI, install it with `pip install termux-cf-adb`.
+Install the latest development version from GitHub:
 
 ```bash
 python3 -m pip install git+https://github.com/jiaozihan1314-creator/qiuhan.git
@@ -131,7 +131,7 @@ cd qiuhan
 python3 -m pip install -e .
 ```
 
-Do not run `pip install termux-cf-adb` until the package is published.
+For a system-managed Python installation, use a virtual environment or pipx.
 
 The package has no third-party runtime dependencies.
 

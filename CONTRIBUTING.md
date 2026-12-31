@@ -13,8 +13,8 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
-The package is not published on PyPI yet. Do not document or rely on
-`pip install termux-cf-adb` until that publishing step is done.
+For releases, see [RELEASING.md](RELEASING.md). Development uses an editable
+installation rather than an installed PyPI package.
 
 The runtime uses only the Python standard library. Keep it that way unless a
 change is discussed first.
