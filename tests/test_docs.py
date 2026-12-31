@@ -19,15 +19,21 @@ def _read(path: Path) -> str:
 def test_readme_documents_pypi_and_source_install() -> None:
     text = _read(ROOT / "README.md")
     assert "https://pypi.org/project/termux-cf-adb/" in text
-    assert "When a release is available on PyPI" in text
-    assert "pip install termux-cf-adb" in text
+    quick_start = text.split("## Quick Start", 1)[1].split("## Architecture", 1)[0]
+    assert "python3 -m pip install termux-cf-adb" in quick_start
+    assert "pipx install termux-cf-adb" in quick_start
+    assert quick_start.index("python3 -m pip install termux-cf-adb") < quick_start.index(
+        "[source installation instructions](#installation)"
+    )
 
 
-def test_readme_quick_start_uses_repository_install() -> None:
+def test_readme_installation_documents_source_fallback() -> None:
     text = _read(ROOT / "README.md")
-    assert "pip install git+https://github.com/jiaozihan1314-creator/qiuhan.git" in text
-    assert "git clone https://github.com/jiaozihan1314-creator/qiuhan.git" in text
-    assert "pip install -e ." in text
+    installation = text.split("## Installation", 1)[1].split("## Usage", 1)[0]
+    assert "if a release is not yet available on PyPI" in installation
+    assert "pip install git+https://github.com/jiaozihan1314-creator/qiuhan.git" in installation
+    assert "git clone https://github.com/jiaozihan1314-creator/qiuhan.git" in installation
+    assert "pip install -e ." in installation
 
 
 def test_readme_documents_disconnect_pairing_prompt_and_device_ip() -> None:
