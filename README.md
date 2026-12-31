@@ -12,23 +12,18 @@ On the Android device, run Termux with `sshd` and a Cloudflare Tunnel that
 points at the Termux SSH listener (commonly `127.0.0.1:8022`). On the laptop,
 install official Google platform-tools, OpenSSH, and `cloudflared`.
 
-For the packaged release, see [PyPI](https://pypi.org/project/termux-cf-adb/). Until the first release is published, install directly from this repository:
+Install a published release from [PyPI](https://pypi.org/project/termux-cf-adb/)
+in a virtual environment:
 
 ```bash
-python3 -m pip install git+https://github.com/jiaozihan1314-creator/qiuhan.git
+python3 -m pip install termux-cf-adb
 ```
 
-Or clone and install editable:
+Or use `pipx install termux-cf-adb` to avoid modifying the system Python.
+For the development version or if a release is not yet available on PyPI,
+install from GitHub using the [source installation instructions](#installation).
 
-```bash
-git clone https://github.com/jiaozihan1314-creator/qiuhan.git
-cd qiuhan
-python3 -m pip install -e .
-```
-
-Use a virtual environment (recommended on externally managed Python installs)
-or `pipx install git+https://github.com/jiaozihan1314-creator/qiuhan.git` to
-avoid modifying the system Python. Then configure and connect:
+Then configure and connect:
 
 ```bash
 termux-cf-adb init-config \
@@ -116,8 +111,8 @@ Requirements:
   [platform-tools](https://developer.android.com/tools/releases/platform-tools)
   (`adb` 35 or newer)
 
-When a release is available on PyPI, install it with `pip install termux-cf-adb`.
-Install the latest development version from GitHub:
+Install a published release from PyPI with `python3 -m pip install termux-cf-adb`.
+For development or if a release is not yet available on PyPI, install from GitHub:
 
 ```bash
 python3 -m pip install git+https://github.com/jiaozihan1314-creator/qiuhan.git
