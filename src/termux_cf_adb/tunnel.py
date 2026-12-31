@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
+import shlex
 import signal
 import socket
 import subprocess
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from termux_cf_adb.errors import TunnelError
@@ -205,6 +208,312 @@ def pid_is_running(pid: int) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class TunnelStopResult:
+    """Outcome of attempting to stop a recorded tunnel process."""
+
+    status: str
+    pid: int
+    detail: str
+
+    @property
+    def stopped(self) -> bool:
+        return self.status == "stopped"
+
+    @property
+    def skipped_unverified(self) -> bool:
+        return self.status == "skipped_unverified"
+
+
+@dataclass(frozen=True)
+class ProcessIdentity:
+    """Live process command line and optional start-time fingerprint."""
+
+    pid: int
+    argv: tuple[str, ...]
+    cmdline: str
+    start_time: str | None
+
+
+def _decode_proc_cmdline(data: bytes) -> list[str]:
+    if not data:
+        return []
+    parts = data.split(b"\0")
+    return [part.decode("utf-8", errors="replace") for part in parts if part]
+
+
+def _read_proc_cmdline(pid: int, *, proc_root: Path) -> list[str] | None:
+    path = proc_root / str(pid) / "cmdline"
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    argv = _decode_proc_cmdline(data)
+    return argv or None
+
+
+def _read_proc_start_time(pid: int, *, proc_root: Path) -> str | None:
+    path = proc_root / str(pid) / "stat"
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    close = text.rfind(")")
+    if close == -1:
+        return None
+    fields = text[close + 1 :].split()
+    # After comm, field 3 is state, so starttime (field 22) is index 19.
+    if len(fields) < 20:
+        return None
+    return fields[19]
+
+
+def _ps_output(
+    pid: int,
+    fmt: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str | None:
+    execute = runner or subprocess.run
+    try:
+        result = execute(
+            ["ps", "-p", str(pid), "-o", fmt],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    # Some ps implementations still print a header even with trailing '='.
+    value = lines[-1]
+    header = fmt.rstrip("=").strip()
+    if value.lower() == header.lower():
+        return None
+    return value
+
+
+def read_process_argv(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> list[str] | None:
+    """Return the live argv for *pid*.
+
+    Prefers Linux ``/proc/<pid>/cmdline`` and falls back to
+    ``ps -p <pid> -o args=`` on macOS/BSD or when procfs is unavailable.
+    """
+    if pid <= 0:
+        return None
+    root = proc_root if proc_root is not None else Path("/proc")
+    argv = _read_proc_cmdline(pid, proc_root=root)
+    if argv:
+        return argv
+    if _linux_proc_pid_is_absent(pid, proc_root=proc_root):
+        return None
+    raw = _ps_output(pid, "args=", runner=runner)
+    if not raw:
+        return None
+    try:
+        parsed = shlex.split(raw)
+    except ValueError:
+        parsed = raw.split()
+    return parsed or None
+
+
+def read_process_start_time(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str | None:
+    """Return a stable process start-time token when the OS exposes one."""
+    if pid <= 0:
+        return None
+    root = proc_root if proc_root is not None else Path("/proc")
+    start_time = _read_proc_start_time(pid, proc_root=root)
+    if start_time:
+        return start_time
+    if _linux_proc_pid_is_absent(pid, proc_root=proc_root):
+        return None
+    return _ps_output(pid, "lstart=", runner=runner)
+
+
+def _linux_proc_pid_is_absent(pid: int, *, proc_root: Path | None) -> bool:
+    """On Linux, a missing /proc/<pid> means the process is gone; skip ps."""
+    if proc_root is not None:
+        return False
+    proc = Path("/proc")
+    return proc.is_dir() and not (proc / str(pid)).exists()
+
+
+def read_process_identity(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> ProcessIdentity | None:
+    argv = read_process_argv(pid, proc_root=proc_root, runner=runner)
+    if not argv:
+        return None
+    return ProcessIdentity(
+        pid=pid,
+        argv=tuple(argv),
+        cmdline=" ".join(argv),
+        start_time=read_process_start_time(pid, proc_root=proc_root, runner=runner),
+    )
+
+
+def executable_is_ssh(argv0: str) -> bool:
+    name = Path(argv0).name.lower()
+    return name in {"ssh", "ssh.exe"}
+
+
+def command_signature(command: Sequence[str]) -> str:
+    payload = "\0".join(command).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def extract_forward_spec(command: Sequence[str]) -> str | None:
+    args = list(command)
+    for index, item in enumerate(args):
+        if item == "-L" and index + 1 < len(args):
+            return args[index + 1]
+        if item.startswith("-L") and item != "-L":
+            return item[2:]
+    return None
+
+
+def argv_contains_token(argv: Sequence[str], token: str) -> bool:
+    if token in argv:
+        return True
+    joined = " ".join(argv)
+    return token in joined.split() or token in joined
+
+
+def process_matches_ssh_tunnel(
+    identity: ProcessIdentity,
+    *,
+    expected_forward_spec: str | None = None,
+    expected_ssh_host: str | None = None,
+    expected_command: Sequence[str] | None = None,
+    expected_start_time: str | None = None,
+) -> tuple[bool, str]:
+    """Return whether *identity* is the recorded localhost SSH tunnel."""
+    if not identity.argv:
+        return False, "process command line is empty"
+    if not executable_is_ssh(identity.argv[0]):
+        return False, (
+            f"pid {identity.pid} is not an ssh process "
+            f"(argv[0]={identity.argv[0]!r})"
+        )
+
+    forward_spec = expected_forward_spec
+    ssh_host = expected_ssh_host
+    if expected_command:
+        forward_spec = forward_spec or extract_forward_spec(expected_command)
+        ssh_host = ssh_host or (expected_command[-1] if expected_command else None)
+
+    if not forward_spec:
+        return False, "recorded tunnel is missing the expected -L forward spec"
+    if not argv_contains_token(identity.argv, forward_spec):
+        return False, (
+            f"pid {identity.pid} ssh command does not contain forward spec "
+            f"{forward_spec}"
+        )
+    if ssh_host and not argv_contains_token(identity.argv, ssh_host):
+        return False, (
+            f"pid {identity.pid} ssh command does not target host {ssh_host}"
+        )
+    if expected_command:
+        for required in ("-N", "-L"):
+            if required in expected_command and required not in identity.argv:
+                # ps fallback may glue flags; also accept the token in the joined line.
+                if not argv_contains_token(identity.argv, required):
+                    return False, (
+                        f"pid {identity.pid} ssh command is missing {required}"
+                    )
+    if expected_start_time and identity.start_time:
+        if identity.start_time != expected_start_time:
+            return False, (
+                f"pid {identity.pid} start time {identity.start_time!r} does not "
+                f"match recorded start time {expected_start_time!r}"
+            )
+    return True, "process matches recorded ssh tunnel"
+
+
+def recorded_tunnel_target(state: dict[str, object]) -> dict[str, object]:
+    """Normalize tunnel target fields stored in state.json."""
+    ssh_host = str(state.get("ssh_host") or state.get("host_alias") or "")
+    local_bind = str(state.get("local_bind") or DEFAULT_BIND_ADDRESS)
+    command = state.get("command")
+    command_list = [str(item) for item in command] if isinstance(command, list) else []
+    forward_spec = str(state.get("forward_spec") or "") or (
+        extract_forward_spec(command_list) or ""
+    )
+    try:
+        local_port = int(state.get("local_port") or 0)
+    except (TypeError, ValueError):
+        local_port = 0
+    try:
+        device_port = int(state.get("device_port") or 0)
+    except (TypeError, ValueError):
+        device_port = 0
+    try:
+        pid = int(state.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    return {
+        "ssh_host": ssh_host,
+        "local_bind": local_bind,
+        "local_port": local_port,
+        "device_ip": str(state.get("device_ip") or ""),
+        "device_port": device_port,
+        "forward_spec": forward_spec,
+        "command": command_list,
+        "command_signature": str(state.get("command_signature") or ""),
+        "start_time": str(state.get("start_time") or "") or None,
+        "pid": pid,
+    }
+
+
+def tunnel_targets_match(recorded: dict[str, object], requested: dict[str, object]) -> bool:
+    keys = ("ssh_host", "local_bind", "local_port", "device_ip", "device_port")
+    return all(recorded.get(key) == requested.get(key) for key in keys)
+
+
+def verify_recorded_tunnel_process(
+    state: dict[str, object],
+    *,
+    proc_root: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[bool, str]:
+    """Check that the PID in *state* is still the recorded SSH tunnel."""
+    target = recorded_tunnel_target(state)
+    pid = int(target["pid"] or 0)
+    if pid <= 0:
+        return False, "no tunnel pid is recorded"
+    if not pid_is_running(pid):
+        return False, f"pid {pid} is not running"
+    identity = read_process_identity(pid, proc_root=proc_root, runner=runner)
+    if identity is None:
+        return False, f"could not inspect command line for pid {pid}"
+    command = target["command"] if isinstance(target["command"], list) else None
+    return process_matches_ssh_tunnel(
+        identity,
+        expected_forward_spec=str(target["forward_spec"] or "") or None,
+        expected_ssh_host=str(target["ssh_host"] or "") or None,
+        expected_command=command or None,
+        expected_start_time=str(target["start_time"]) if target["start_time"] else None,
+    )
+
+
 def start_tunnel(
     command: Sequence[str],
     *,
@@ -223,22 +532,106 @@ def start_tunnel(
     )
 
 
-def stop_tunnel(pid: int, *, timeout: float = 3.0) -> None:
-    if not pid_is_running(pid):
+def stop_owned_process(
+    process: subprocess.Popen[bytes],
+    *,
+    timeout: float = 3.0,
+) -> None:
+    """Terminate a tunnel process that this interpreter started."""
+    if process.poll() is not None:
         return
+    try:
+        process.terminate()
+    except OSError:
+        return
+    try:
+        process.wait(timeout=timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        process.kill()
+    except OSError:
+        return
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return
+
+
+def stop_tunnel(
+    pid: int,
+    *,
+    timeout: float = 3.0,
+    expected_command: Sequence[str] | None = None,
+    expected_forward_spec: str | None = None,
+    expected_ssh_host: str | None = None,
+    expected_start_time: str | None = None,
+    proc_root: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> TunnelStopResult:
+    """Send SIGTERM only after verifying *pid* is the expected ssh tunnel."""
+    if pid <= 0 or not pid_is_running(pid):
+        return TunnelStopResult(
+            status="already_dead",
+            pid=pid,
+            detail=f"pid {pid} is not running",
+        )
+
+    identity = read_process_identity(pid, proc_root=proc_root, runner=runner)
+    if identity is None:
+        return TunnelStopResult(
+            status="skipped_unverified",
+            pid=pid,
+            detail=(
+                f"refusing to signal pid {pid}: could not inspect its command line"
+            ),
+        )
+
+    matches, reason = process_matches_ssh_tunnel(
+        identity,
+        expected_forward_spec=expected_forward_spec,
+        expected_ssh_host=expected_ssh_host,
+        expected_command=expected_command,
+        expected_start_time=expected_start_time,
+    )
+    if not matches:
+        return TunnelStopResult(
+            status="skipped_unverified",
+            pid=pid,
+            detail=f"refusing to signal pid {pid}: {reason}",
+        )
+
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
-        return
+        return TunnelStopResult(
+            status="already_dead",
+            pid=pid,
+            detail=f"pid {pid} exited before SIGTERM",
+        )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not pid_is_running(pid):
-            return
+            return TunnelStopResult(
+                status="stopped",
+                pid=pid,
+                detail=f"stopped ssh tunnel pid {pid}",
+            )
         time.sleep(0.05)
     try:
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
-        return
+        return TunnelStopResult(
+            status="stopped",
+            pid=pid,
+            detail=f"stopped ssh tunnel pid {pid}",
+        )
+    return TunnelStopResult(
+        status="stopped",
+        pid=pid,
+        detail=f"stopped ssh tunnel pid {pid}",
+    )
 
 
 def read_process_stderr(process: subprocess.Popen[bytes]) -> str:
@@ -268,7 +661,7 @@ def ensure_tunnel_started(
             message = f"{message}: {detail}"
         raise TunnelError(message)
     if not wait_for_local_port(local_port, timeout=wait_timeout):
-        stop_tunnel(process.pid)
+        stop_owned_process(process)
         raise TunnelError(
             f"timed out waiting for localhost:{local_port} after starting the SSH tunnel"
         )

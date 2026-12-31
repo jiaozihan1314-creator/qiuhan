@@ -11,6 +11,7 @@ from termux_cf_adb.adb import (
     AdbError,
     benchmark_device,
     connect_device,
+    disconnect_device,
     is_outdated_adb,
     looks_like_system_or_debian_adb,
     outdated_adb_warning,
@@ -121,12 +122,16 @@ def test_pair_and_connect_use_localhost_serial() -> None:
             return FakeCompleted(stdout="Successfully paired to 127.0.0.1:5556\n")
         if args[1] == "connect":
             return FakeCompleted(stdout="connected to 127.0.0.1:5555\n")
+        if args[1] == "disconnect":
+            return FakeCompleted(stdout="disconnected 127.0.0.1:5555\n")
         raise AssertionError(args)
 
     pair_device("adb", local_port=5556, code="123456", runner=runner)
     connect_device("adb", local_port=5555, runner=runner)
+    disconnect_device("adb", local_port=5555, runner=runner)
     assert calls[0] == ["adb", "pair", "127.0.0.1:5556", "123456"]
     assert calls[1] == ["adb", "connect", "127.0.0.1:5555"]
+    assert calls[2] == ["adb", "disconnect", "127.0.0.1:5555"]
 
 
 def test_connect_rejects_non_localhost_bind() -> None:

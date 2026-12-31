@@ -281,6 +281,21 @@ def connect_device(
     return output
 
 
+def disconnect_device(
+    adb_bin: str,
+    *,
+    local_port: int,
+    bind_address: str = "127.0.0.1",
+    runner: Runner | None = None,
+) -> str:
+    serial = localhost_serial(local_port, bind_address=bind_address)
+    result = _run([adb_bin, "disconnect", serial], runner=runner, timeout=15.0)
+    output = ((result.stdout or "") + (result.stderr or "")).strip()
+    if result.returncode != 0:
+        raise AdbError(output or f"adb disconnect failed for {serial}")
+    return output or f"disconnected {serial}"
+
+
 def measure_shell_latency_ms(
     adb_bin: str,
     *,

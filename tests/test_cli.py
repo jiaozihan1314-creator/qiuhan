@@ -129,9 +129,10 @@ def test_connect_starts_localhost_tunnel_and_adb(
     monkeypatch.setattr("termux_cf_adb.cli.start_tunnel", fake_start)
     monkeypatch.setattr("termux_cf_adb.cli.ensure_tunnel_started", lambda *a, **k: None)
     monkeypatch.setattr("termux_cf_adb.cli.pid_is_running", lambda pid: False)
-    monkeypatch.setattr("termux_cf_adb.cli.local_port_is_open", lambda port: False)
+    monkeypatch.setattr(
+        "termux_cf_adb.cli.local_port_is_open", lambda port, host="127.0.0.1": False
+    )
     monkeypatch.setattr("termux_cf_adb.adb.subprocess.run", fake_run)
-    monkeypatch.setattr("subprocess.run", fake_run)
 
     code = main(["connect"])
     captured = capsys.readouterr()
@@ -175,7 +176,10 @@ def test_pair_uses_temporary_localhost_tunnel(
     monkeypatch.setattr("termux_cf_adb.cli.find_adb", lambda: "/opt/platform-tools/adb")
     monkeypatch.setattr("termux_cf_adb.cli.start_tunnel", fake_start)
     monkeypatch.setattr("termux_cf_adb.cli.ensure_tunnel_started", lambda *a, **k: None)
-    monkeypatch.setattr("termux_cf_adb.cli.stop_tunnel", lambda pid: stopped.append(pid))
+    monkeypatch.setattr(
+        "termux_cf_adb.cli.stop_owned_process",
+        lambda process: stopped.append(process.pid),
+    )
     monkeypatch.setattr("termux_cf_adb.adb.subprocess.run", fake_run)
 
     code = main(["pair", "--pairing-port", "37001", "--code", "123456"])
@@ -198,7 +202,9 @@ def test_status_reports_missing_tunnel_and_devices(
         raise AssertionError(args)
 
     monkeypatch.setattr("termux_cf_adb.cli.find_adb", lambda: "/opt/platform-tools/adb")
-    monkeypatch.setattr("termux_cf_adb.cli.local_port_is_open", lambda port: False)
+    monkeypatch.setattr(
+        "termux_cf_adb.cli.local_port_is_open", lambda port, host="127.0.0.1": False
+    )
     monkeypatch.setattr("termux_cf_adb.adb.subprocess.run", fake_run)
 
     code = main(["status"])
@@ -296,5 +302,14 @@ def test_help_lists_required_subcommands(capsys: pytest.CaptureFixture[str]) -> 
         main(["--help"])
     captured = capsys.readouterr()
     assert exc.value.code == 0
-    for command in ("init-config", "pair", "connect", "status", "benchmark", "doctor"):
+    for command in (
+        "init-config",
+        "pair",
+        "connect",
+        "disconnect",
+        "status",
+        "benchmark",
+        "doctor",
+    ):
         assert command in captured.out
+    assert "stop" in captured.out
