@@ -32,9 +32,9 @@ from termux_cf_adb.config import (
     DEFAULT_SSH_USER,
     AppConfig,
     ConfigError,
+    clear_state,
     default_config_path,
     default_ssh_config_path,
-    clear_state,
     load_config,
     load_state,
     save_config,
@@ -45,8 +45,8 @@ from termux_cf_adb.errors import SshConfigError, TermuxCfAdbError, TunnelError
 from termux_cf_adb.ssh_config import (
     build_ssh_host_config,
     render_ssh_block,
-    ssh_config_has_alias,
     upsert_ssh_config,
+    verify_effective_ssh_config,
 )
 from termux_cf_adb.tunnel import (
     DEFAULT_BIND_ADDRESS,
@@ -61,6 +61,7 @@ from termux_cf_adb.tunnel import (
     read_process_start_time,
     recorded_tunnel_target,
     start_tunnel,
+    state_int,
     stop_owned_process,
     stop_tunnel,
     tunnel_targets_match,
@@ -118,6 +119,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite an existing configuration file",
     )
+
+    port_cmd = sub.add_parser("set-port", help="Save an explicitly supplied wireless debugging port")
+    port_cmd.add_argument("device_port", type=int, help="Current wireless debugging connect port")
+    port_cmd.add_argument("--device-ip", help="Current wireless debugging IP if it changed")
 
     pair_cmd = sub.add_parser(
         "pair", help="Pair wireless debugging through a temporary localhost tunnel"
@@ -216,7 +221,7 @@ def _pairing_code(explicit: str | None) -> str:
     )
 
 
-def _requested_tunnel_target(config: AppConfig) -> dict[str, object]:
+def _requested_tunnel_target(config: AppConfig, ssh_path: Path) -> dict[str, object]:
     bind = DEFAULT_BIND_ADDRESS
     spec = build_forward_spec(
         local_port=config.local_port,
@@ -226,6 +231,10 @@ def _requested_tunnel_target(config: AppConfig) -> dict[str, object]:
     )
     return {
         "ssh_host": config.host_alias,
+        "hostname": config.hostname,
+        "ssh_user": config.ssh_user,
+        "identity_file": config.identity_file,
+        "ssh_config": str(ssh_path.expanduser().resolve()),
         "local_bind": bind,
         "local_port": config.local_port,
         "device_ip": config.device_ip,
@@ -239,12 +248,17 @@ def _tunnel_state_payload(
     pid: int,
     config: AppConfig,
     command: Sequence[str],
+    ssh_path: Path,
 ) -> dict[str, object]:
-    target = _requested_tunnel_target(config)
+    target = _requested_tunnel_target(config, ssh_path)
     start_time = read_process_start_time(pid)
     payload: dict[str, object] = {
         "pid": pid,
         "ssh_host": target["ssh_host"],
+        "hostname": target["hostname"],
+        "ssh_user": target["ssh_user"],
+        "identity_file": target["identity_file"],
+        "ssh_config": target["ssh_config"],
         "host_alias": config.host_alias,
         "local_bind": target["local_bind"],
         "local_port": target["local_port"],
@@ -275,7 +289,7 @@ def _adb_disconnect_endpoint(local_port: int, local_bind: str) -> None:
 
 def _stop_recorded_tunnel(state: dict[str, object]) -> TunnelStopResult:
     target = recorded_tunnel_target(state)
-    pid = int(target.get("pid") or 0)
+    pid = state_int(target.get("pid"))
     command = target.get("command")
     command_list = command if isinstance(command, list) else None
     return stop_tunnel(
@@ -347,14 +361,32 @@ def cmd_init_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_set_port(args: argparse.Namespace) -> int:
+    path = _config_path(args)
+    config = load_config(path)
+    config.device_port = args.device_port
+    if args.device_ip is not None:
+        config.device_ip = args.device_ip
+    save_config(config, path)
+    _print("Updated wireless debugging target. Run connect to use the new target.")
+    return 0
+
+
 def cmd_pair(args: argparse.Namespace) -> int:
-    config = load_config(_config_path(args))
-    local_pair_port = args.local_pair_port or config.local_pair_port
+    config_path = _config_path(args)
+    config = load_config(config_path)
+    local_pair_port = args.local_pair_port if args.local_pair_port is not None else config.local_pair_port
+    recorded = recorded_tunnel_target(load_state(config_path))
+    if local_pair_port in (config.local_port, recorded.get("local_port")):
+        raise TunnelError("pairing local port must differ from the connection local port")
+    ssh_path = _ssh_config_path(args)
+    verify_effective_ssh_config(ssh_path, config)
     command = build_ssh_tunnel_command(
         host_alias=config.host_alias,
         local_port=local_pair_port,
         device_ip=config.device_ip,
         device_port=args.pairing_port,
+        ssh_config=ssh_path,
     )
     if not command_binds_localhost_only(command):
         raise TunnelError("pairing tunnel must bind to localhost")
@@ -371,7 +403,8 @@ def cmd_pair(args: argparse.Namespace) -> int:
 
 
 def cmd_connect(args: argparse.Namespace) -> int:
-    config = load_config(_config_path(args))
+    config_path = _config_path(args)
+    config = load_config(config_path)
     if args.local_port is not None:
         config.local_port = args.local_port
     if args.device_ip is not None:
@@ -381,28 +414,25 @@ def cmd_connect(args: argparse.Namespace) -> int:
     config = validate_config(config)
 
     ssh_path = _ssh_config_path(args)
-    if not ssh_config_has_alias(ssh_path, config.host_alias):
-        raise SshConfigError(
-            f"SSH config at {ssh_path} is missing a valid managed Host block for "
-            f"{config.host_alias}. Run `termux-cf-adb init-config --write-ssh`."
-        )
+    verify_effective_ssh_config(ssh_path, config)
 
     command = build_ssh_tunnel_command(
         host_alias=config.host_alias,
         local_port=config.local_port,
         device_ip=config.device_ip,
         device_port=config.device_port,
+        ssh_config=ssh_path,
     )
     adb_bin = _require_adb()
-    requested = _requested_tunnel_target(config)
-    state = load_state()
+    requested = _requested_tunnel_target(config, ssh_path)
+    state = load_state(config_path)
     recorded = recorded_tunnel_target(state) if state else {}
-    pid = int(recorded.get("pid") or 0) if recorded else 0
+    pid = state_int(recorded.get("pid")) if recorded else 0
     reused = False
     if pid and pid_is_running(pid):
         identity_ok, identity_reason = verify_recorded_tunnel_process(state)
         recorded_bind = str(recorded.get("local_bind") or DEFAULT_BIND_ADDRESS)
-        recorded_port = int(recorded.get("local_port") or 0)
+        recorded_port = state_int(recorded.get("local_port"))
         port_open = False
         if recorded_port:
             try:
@@ -421,10 +451,10 @@ def cmd_connect(args: argparse.Namespace) -> int:
             elif not target_ok:
                 _print(
                     "Existing tunnel target does not match the requested "
-                    "ssh_host/local_bind/local_port/device_ip/device_port; "
+                    "SSH identity or forwarding endpoint; "
                     "restarting the tunnel."
                 )
-            if recorded_port:
+            if recorded_port and identity_ok:
                 _adb_disconnect_endpoint(recorded_port, recorded_bind)
             stop_result = _stop_recorded_tunnel(state)
             _describe_stop_result(stop_result)
@@ -432,19 +462,30 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 _warn(
                     "stale tunnel state was cleared without signalling the unverified pid"
                 )
-            clear_state()
+            clear_state(config_path)
     elif pid:
         _print(f"Recorded tunnel pid {pid} is already dead; starting a new tunnel.")
-        clear_state()
+        clear_state(config_path)
 
     if not reused:
         process = start_tunnel(command)
-        ensure_tunnel_started(process, local_port=config.local_port)
-        pid = process.pid
-        save_state(_tunnel_state_payload(pid=pid, config=config, command=command))
+        try:
+            ensure_tunnel_started(process, local_port=config.local_port)
+            pid = process.pid
+            output = connect_device(adb_bin, local_port=config.local_port)
+            save_state(_tunnel_state_payload(
+                pid=pid, config=config, command=command, ssh_path=ssh_path
+            ), config_path)
+        except BaseException:
+            stop_owned_process(process)
+            raise
         _print(f"Started SSH tunnel pid {pid}")
-
-    output = connect_device(adb_bin, local_port=config.local_port)
+    else:
+        try:
+            output = connect_device(adb_bin, local_port=config.local_port)
+        except (AdbError, KeyboardInterrupt):
+            _warn("Existing tunnel was left running; use disconnect to stop it.")
+            raise
     serial = localhost_serial(config.local_port)
     _print(output)
     _print(f"ADB serial: {serial}")
@@ -454,36 +495,27 @@ def cmd_connect(args: argparse.Namespace) -> int:
 
 
 def cmd_disconnect(args: argparse.Namespace) -> int:
-    state = load_state()
+    config_path = _config_path(args)
+    state = load_state(config_path)
     if not state:
         _print("No recorded SSH tunnel to disconnect.")
         return 0
 
     recorded = recorded_tunnel_target(state)
-    pid = int(recorded.get("pid") or 0)
-    local_port = int(recorded.get("local_port") or 0)
+    pid = state_int(recorded.get("pid"))
+    local_port = state_int(recorded.get("local_port"))
     local_bind = str(recorded.get("local_bind") or DEFAULT_BIND_ADDRESS)
 
-    if local_port:
-        try:
-            _adb_disconnect_endpoint(local_port, local_bind)
-        except (AdbError, TunnelError) as exc:
-            _warn(f"adb disconnect skipped: {exc}")
-    else:
-        try:
-            config = load_config(_config_path(args))
-            _adb_disconnect_endpoint(config.local_port, DEFAULT_BIND_ADDRESS)
-        except ConfigError:
-            _print("No local ADB endpoint recorded; skipped adb disconnect.")
-
     if not pid:
-        clear_state()
+        clear_state(config_path)
         _print("Cleared tunnel state; no pid was recorded.")
         return 0
 
     result = _stop_recorded_tunnel(state)
     _describe_stop_result(result)
-    clear_state()
+    if result.status == "stopped" and local_port:
+        _adb_disconnect_endpoint(local_port, local_bind)
+    clear_state(config_path)
     _print("Cleared tunnel state.")
     if result.skipped_unverified:
         return 1
@@ -504,12 +536,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         config = None
         serial = None
 
-    state = load_state()
+    state = load_state(config_path)
     recorded = recorded_tunnel_target(state) if state else {}
-    pid = int(recorded.get("pid") or 0) if recorded else 0
+    pid = state_int(recorded.get("pid")) if recorded else 0
+    tunnel_ok = False
     if pid and pid_is_running(pid):
         identity_ok, identity_reason = verify_recorded_tunnel_process(state)
         if identity_ok:
+            tunnel_ok = True
             _print(f"Tunnel: running (pid {pid})")
         else:
             _print(f"Tunnel: pid {pid} is running but identity check failed")
@@ -526,15 +560,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         _print("Tunnel: not running")
 
-    local_bind = DEFAULT_BIND_ADDRESS
-    local_port = config.local_port if config is not None else int(recorded.get("local_port") or 0)
-    if recorded.get("local_bind"):
-        local_bind = str(recorded.get("local_bind"))
+    local_bind = str(recorded.get("local_bind") or DEFAULT_BIND_ADDRESS)
+    local_port = state_int(recorded.get("local_port")) or (config.local_port if config else 0)
+    port_open = False
     if local_port:
-        if local_port_is_open(local_port, host=local_bind):
-            _print(f"Local port {local_port}: open on {local_bind}")
-        else:
-            _print(f"Local port {local_port}: closed")
+        serial = localhost_serial(local_port, bind_address=local_bind)
+        _print(f"Active ADB endpoint: {serial}")
+        port_open = local_port_is_open(local_port, host=local_bind)
+        _print(f"Local port {local_port}: {'open' if port_open else 'closed'} on {local_bind}")
 
     adb_bin = find_adb()
     if not adb_bin:
@@ -554,13 +587,21 @@ def cmd_status(args: argparse.Namespace) -> int:
             if serial and device.serial == serial:
                 marker = "  <-- tunnel"
             _print(f"  {device.serial}\t{device.state}{marker}")
-    return 0
+    return 0 if tunnel_ok and port_open and any(d.serial == serial and d.state == "device" for d in devices) else 1
 
 
 def cmd_benchmark(args: argparse.Namespace) -> int:
-    config = load_config(_config_path(args))
+    config_path = _config_path(args)
+    config = load_config(config_path)
+    state = load_state(config_path)
+    recorded = recorded_tunnel_target(state)
+    if not state or not verify_recorded_tunnel_process(state)[0]:
+        raise TunnelError("no verified running tunnel; run connect first")
     adb_bin = _require_adb()
-    serial = localhost_serial(config.local_port)
+    serial = localhost_serial(
+        state_int(recorded.get("local_port")) or config.local_port,
+        bind_address=str(recorded.get("local_bind") or DEFAULT_BIND_ADDRESS),
+    )
     devices = list_devices(adb_bin)
     match = next((device for device in devices if device.serial == serial), None)
     if match is None or match.state != "device":
@@ -627,14 +668,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ssh_path = _ssh_config_path(args)
     if config is None:
         report(False, "ssh-config", f"skipped because config is missing ({ssh_path})")
-    elif ssh_config_has_alias(ssh_path, config.host_alias):
-        report(True, "ssh-config", f"managed Host {config.host_alias} in {ssh_path}")
     else:
-        report(
-            False,
-            "ssh-config",
-            f"missing managed Host {config.host_alias} in {ssh_path}",
-        )
+        try:
+            verify_effective_ssh_config(ssh_path, config)
+            report(True, "ssh-config", f"managed Host {config.host_alias} in {ssh_path}")
+        except SshConfigError as exc:
+            report(False, "ssh-config", str(exc))
+
+    if config is not None and (
+        config.hostname == DEFAULT_HOSTNAME or config.ssh_user == DEFAULT_SSH_USER
+    ):
+        report(True, "placeholders", "replace example hostname and username with your own values", warning=True)
 
     if config is not None:
         wireless_hint = (
@@ -667,6 +711,7 @@ def dispatch(args: argparse.Namespace) -> int:
     commands = {
         "init-config": cmd_init_config,
         "pair": cmd_pair,
+        "set-port": cmd_set_port,
         "connect": cmd_connect,
         "disconnect": cmd_disconnect,
         "stop": cmd_disconnect,

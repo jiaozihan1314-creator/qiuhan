@@ -119,6 +119,7 @@ def test_pair_and_connect_use_localhost_serial() -> None:
     def runner(args: list[str], **kwargs: Any) -> FakeCompleted:
         calls.append(list(args))
         if args[1] == "pair":
+            assert kwargs["input"] == "123456\n"
             return FakeCompleted(stdout="Successfully paired to 127.0.0.1:5556\n")
         if args[1] == "connect":
             return FakeCompleted(stdout="connected to 127.0.0.1:5555\n")
@@ -129,7 +130,7 @@ def test_pair_and_connect_use_localhost_serial() -> None:
     pair_device("adb", local_port=5556, code="123456", runner=runner)
     connect_device("adb", local_port=5555, runner=runner)
     disconnect_device("adb", local_port=5555, runner=runner)
-    assert calls[0] == ["adb", "pair", "127.0.0.1:5556", "123456"]
+    assert calls[0] == ["adb", "pair", "127.0.0.1:5556"]
     assert calls[1] == ["adb", "connect", "127.0.0.1:5555"]
     assert calls[2] == ["adb", "disconnect", "127.0.0.1:5555"]
 

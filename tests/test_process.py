@@ -129,6 +129,10 @@ def test_tunnel_targets_match_detects_rotated_device_port() -> None:
     )
     requested = {
         "ssh_host": "termux-phone",
+        "hostname": "",
+        "ssh_user": "",
+        "identity_file": "",
+        "ssh_config": "",
         "local_bind": "127.0.0.1",
         "local_port": 5555,
         "device_ip": "127.0.0.1",

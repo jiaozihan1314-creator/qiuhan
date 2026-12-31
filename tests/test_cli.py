@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from termux_cf_adb.cli import main
-from termux_cf_adb.config import load_config
+from termux_cf_adb.config import load_config, save_state
 from termux_cf_adb.ssh_config import ssh_config_has_alias
 
 PLATFORM_TOOLS_35 = """Android Debug Bridge version 1.0.41
@@ -129,6 +129,8 @@ def test_connect_starts_localhost_tunnel_and_adb(
     monkeypatch.setattr("termux_cf_adb.cli.start_tunnel", fake_start)
     monkeypatch.setattr("termux_cf_adb.cli.ensure_tunnel_started", lambda *a, **k: None)
     monkeypatch.setattr("termux_cf_adb.cli.pid_is_running", lambda pid: False)
+    # The fake PID does not identify a real process on Linux or macOS.
+    monkeypatch.setattr("termux_cf_adb.cli.read_process_start_time", lambda pid: "1000")
     monkeypatch.setattr(
         "termux_cf_adb.cli.local_port_is_open", lambda port, host="127.0.0.1": False
     )
@@ -169,7 +171,8 @@ def test_pair_uses_temporary_localhost_tunnel(
             return FakeCompleted(stdout=PLATFORM_TOOLS_35)
         if args[1] == "pair":
             assert args[2] == "127.0.0.1:5556"
-            assert args[3] == "123456"
+            assert len(args) == 3
+            assert kwargs["input"] == "123456\n"
             return FakeCompleted(stdout="Successfully paired to 127.0.0.1:5556\n")
         raise AssertionError(args)
 
@@ -209,7 +212,7 @@ def test_status_reports_missing_tunnel_and_devices(
 
     code = main(["status"])
     captured = capsys.readouterr()
-    assert code == 0
+    assert code == 1
     assert "Tunnel: not running" in captured.out
     assert "ADB devices: none" in captured.out
     assert "127.0.0.1:5555" in captured.out
@@ -220,6 +223,8 @@ def test_benchmark_prints_latency_stats(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    save_state({"pid": 4242, "local_port": 5555})
+    monkeypatch.setattr("termux_cf_adb.cli.verify_recorded_tunnel_process", lambda _: (True, "match"))
     ticks = iter([1.0, 1.02, 1.02, 1.05])
 
     def fake_run(args: list[str], **kwargs: Any) -> FakeCompleted:
