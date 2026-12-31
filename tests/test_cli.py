@@ -129,6 +129,8 @@ def test_connect_starts_localhost_tunnel_and_adb(
     monkeypatch.setattr("termux_cf_adb.cli.start_tunnel", fake_start)
     monkeypatch.setattr("termux_cf_adb.cli.ensure_tunnel_started", lambda *a, **k: None)
     monkeypatch.setattr("termux_cf_adb.cli.pid_is_running", lambda pid: False)
+    # The fake PID does not identify a real process on Linux or macOS.
+    monkeypatch.setattr("termux_cf_adb.cli.read_process_start_time", lambda pid: "1000")
     monkeypatch.setattr(
         "termux_cf_adb.cli.local_port_is_open", lambda port, host="127.0.0.1": False
     )
